@@ -4,7 +4,10 @@ import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.getRequestedFor;
+import static com.github.tomakehurst.wiremock.client.WireMock.matchingJsonPath;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
+import static com.github.tomakehurst.wiremock.client.WireMock.post;
+import static com.github.tomakehurst.wiremock.client.WireMock.postRequestedFor;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -15,6 +18,7 @@ import io.github.stag7824.mergeradar.claims.ClaimDetector;
 import io.github.stag7824.mergeradar.claims.ClaimStatus;
 import io.github.stag7824.mergeradar.github.GitHubClient;
 import io.github.stag7824.mergeradar.health.RepoHealthService;
+import io.github.stag7824.mergeradar.testing.Fixtures;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -37,8 +41,12 @@ class IssueFinderTest {
   void start() {
     server = new WireMockServer(wireMockConfig().dynamicPort());
     server.start();
+    useClient("test");
+  }
+
+  private void useClient(String token) {
     Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-    GitHubClient github = GitHubClient.builder().baseUrl(server.baseUrl()).build();
+    GitHubClient github = GitHubClient.builder().baseUrl(server.baseUrl()).token(token).build();
     finder =
         new IssueFinder(
             github, new RepoHealthService(github, clock, 3), new ClaimDetector(), clock, 4);
@@ -90,6 +98,112 @@ class IssueFinderTest {
         Duration.ofDays(30));
   }
 
+  private void stubLinkedIssue(String timeline) {
+    stubHealthyRepo("apache/cloudstack");
+    server.stubFor(
+        get(urlPathEqualTo("/repos/apache/cloudstack/issues"))
+            .willReturn(okJson("[" + Fixtures.text("issue-14709.json") + "]")));
+    server.stubFor(
+        get(urlPathEqualTo("/repos/apache/cloudstack/issues/14709/timeline"))
+            .willReturn(okJson(timeline)));
+  }
+
+  private Report linkedReport() {
+    return finder.find(query(List.of("apache/cloudstack"), false, true));
+  }
+
+  private static final String CONNECTED =
+      """
+      [{"event":"connected","created_at":"2026-11-23T07:11:43Z"}]
+      """;
+
+  @Test
+  void aSidebarLinkAloneClaimsTheIssue() {
+    stubLinkedIssue(CONNECTED);
+    server.stubFor(
+        post("/graphql")
+            .withRequestBody(matchingJsonPath("$.variables.number", equalTo("14709")))
+            .withRequestBody(matchingJsonPath("$.variables.owner", equalTo("apache")))
+            .withRequestBody(matchingJsonPath("$.variables.name", equalTo("cloudstack")))
+            .willReturn(okJson(Fixtures.text("linked-14709.json"))));
+
+    Report report = linkedReport();
+    assertThat(report.errors()).isEmpty();
+    assertThat(report.candidates().getFirst().claim().status()).isEqualTo(ClaimStatus.CLAIMED);
+    assertThat(report.candidates().getFirst().claim().reasons())
+        .containsExactly("open pull request #14722");
+  }
+
+  @Test
+  void mentionedAndConnectedPrIsCountedOnce() {
+    stubLinkedIssue(Fixtures.text("timeline-14709.json"));
+    server.stubFor(post("/graphql").willReturn(okJson(Fixtures.text("linked-14709.json"))));
+    assertThat(linkedReport().candidates().getFirst().claim().reasons())
+        .containsExactly("open pull request #14722");
+  }
+
+  @Test
+  void distinguishesClosedAndMergedAcrossPages() {
+    stubLinkedIssue(CONNECTED);
+    server.stubFor(
+        post("/graphql")
+            .withRequestBody(matchingJsonPath("$.variables.after", equalTo("MQ")))
+            .willReturn(
+                okJson(
+                    """
+                    {"data":{"repository":{"issue":{"closedByPullRequestsReferences":{
+                      "nodes":[{"number":12,"state":"MERGED","repository":{"nameWithOwner":"other/repo"},
+                      "createdAt":"2026-11-17T14:19:00Z","mergedAt":"2026-11-20T14:19:00Z"}],
+                      "pageInfo":{"hasNextPage":false}}}}}}
+                    """)));
+    server.stubFor(
+        post("/graphql")
+            .atPriority(10)
+            .willReturn(
+                okJson(
+                    Fixtures.text("linked-14709.json")
+                        .replace("OPEN", "CLOSED")
+                        .replace("\"hasNextPage\": false", "\"hasNextPage\": true"))));
+    var claim = linkedReport().candidates().getFirst().claim();
+    assertThat(claim.status()).isEqualTo(ClaimStatus.PROBABLY_FIXED);
+    assertThat(claim.reasons()).containsExactly("merged pull request other/repo#12 references it");
+    assertThat(claim.abandonedPullRequests()).isEqualTo(1);
+  }
+
+  @Test
+  void graphQlErrorsDoNotMakeAnIssueLookAvailable() {
+    stubLinkedIssue(CONNECTED);
+    server.stubFor(post("/graphql").willReturn(okJson("{\"errors\":[{\"message\":\"denied\"}]}")));
+    Report report = linkedReport();
+    assertThat(report.candidates()).isEmpty();
+    assertThat(report.errors())
+        .singleElement()
+        .asString()
+        .contains("apache/cloudstack#14709", "GraphQL");
+  }
+
+  @Test
+  void incompleteLinkIsReportedInsteadOfAssumingItIsClosed() {
+    stubLinkedIssue(CONNECTED);
+    server.stubFor(
+        post("/graphql")
+            .willReturn(okJson(Fixtures.text("linked-14709.json").replace("OPEN", "UNKNOWN"))));
+    Report report = linkedReport();
+    assertThat(report.candidates()).isEmpty();
+    assertThat(report.errors())
+        .singleElement()
+        .asString()
+        .contains("Incomplete GraphQL pull request");
+  }
+
+  @Test
+  void anonymousSearchStillWorksWithoutGraphQl() {
+    useClient(null);
+    stubLinkedIssue(CONNECTED);
+    assertThat(linkedReport().candidates().getFirst().claim().available()).isTrue();
+    server.verify(0, postRequestedFor(urlPathEqualTo("/graphql")));
+  }
+
   @Test
   void findsUnclaimedIssuesAndSkipsTheRest() {
     stubHealthyRepo("x/y");
@@ -123,6 +237,7 @@ class IssueFinderTest {
 
     assertThat(report.candidates()).extracting(c -> c.issue().number()).containsExactly(1);
     assertThat(report.errors()).isEmpty();
+    server.verify(0, postRequestedFor(urlPathEqualTo("/graphql")));
     // Issue 3 is assigned, so its timeline is never fetched.
     server.verify(0, getRequestedFor(urlPathEqualTo("/repos/x/y/issues/3/timeline")));
   }

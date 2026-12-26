@@ -1,0 +1,25 @@
+{
+  "data": {
+    "repository": {
+      "issue": {
+        "closedByPullRequestsReferences": {
+          "nodes": [
+            {
+              "number": 14722,
+              "state": "OPEN",
+              "createdAt": "2026-11-17T14:19:00Z",
+              "mergedAt": null,
+              "repository": {
+                "nameWithOwner": "apache/cloudstack"
+              }
+            }
+          ],
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": "MQ"
+          }
+        }
+      }
+    }
+  }
+}

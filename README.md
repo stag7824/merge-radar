@@ -195,9 +195,9 @@ Decisions worth knowing about:
 - **Window coverage.** Health reads at most 300 recently updated closed pull requests. A `+`
   after the merged count means the limit was reached inside the window, so the counts are a
   lower bound.
-- **Linked pull requests without a mention.** A pull request linked to an issue only through the
-  "Development" sidebar shows up in the timeline without its number, so it is not detected unless
-  it also mentions the issue (most do, with "Fixes #123").
+- **Linked pull requests without a mention.** With a token, merge-radar checks GitHub's
+  Development sidebar links via GraphQL when a timeline contains a `connected` event.
+  Anonymous scans rely on REST and can miss pull requests linked only through the sidebar.
 - **Claim phrases are English only.**
 - **Apache projects.** Apache committers get their rights from the ASF, not from GitHub, so
   GitHub labels most of them `CONTRIBUTOR` too. In CloudStack that means committers' own pull

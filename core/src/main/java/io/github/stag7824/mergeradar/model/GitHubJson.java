@@ -8,7 +8,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-/** Converts GitHub REST JSON into merge-radar's records. */
+/** Converts GitHub JSON into merge-radar's records. */
 public final class GitHubJson {
 
   private GitHubJson() {}
@@ -82,6 +82,17 @@ public final class GitHubJson {
               at, json.path("assignee").path("login").asText(""), event.equals("assigned"));
       default -> new TimelineEvent.Other(at, event);
     };
+  }
+
+  /** Convert a GraphQL pull request to the same state convention as the REST timeline. */
+  public static TimelineEvent.CrossReference linkedPullRequest(JsonNode pr) {
+    return new TimelineEvent.CrossReference(
+        instant(pr, "createdAt"),
+        pr.path("repository").path("nameWithOwner").asText(),
+        pr.path("number").asInt(),
+        true,
+        "OPEN".equals(pr.path("state").asText()) ? "open" : "closed",
+        instant(pr, "mergedAt"));
   }
 
   private static List<String> names(JsonNode array, String field) {

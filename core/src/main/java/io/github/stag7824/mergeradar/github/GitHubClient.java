@@ -21,7 +21,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * A small, read-only client for the GitHub REST API.
+ * A small, read-only client for GitHub REST endpoints and linked pull requests via GraphQL.
  *
  * <p>It does three things a naive client does not:
  *
@@ -97,25 +97,104 @@ public final class GitHubClient {
     return lastRateLimit.get();
   }
 
+  private static final String LINKED_PRS =
+      """
+      query($owner: String!, $name: String!, $number: Int!, $after: String) {
+        repository(owner: $owner, name: $name) {
+          issue(number: $number) {
+            closedByPullRequestsReferences(first: 100, after: $after, includeClosedPrs: true) {
+              nodes { number state createdAt mergedAt repository { nameWithOwner } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }
+      }
+      """;
+
+  /** Resolves Development sidebar links. Anonymous requests can only use REST. */
+  public List<JsonNode> linkedPullRequests(String repo, int number) {
+    if (token == null || token.isBlank()) {
+      return List.of();
+    }
+    String[] parts = repo.split("/", 2);
+    var variables =
+        mapper
+            .createObjectNode()
+            .put("owner", parts[0])
+            .put("name", parts[1])
+            .put("number", number);
+    var body = mapper.createObjectNode().put("query", LINKED_PRS);
+    body.set("variables", variables);
+    String url = resolve("graphql");
+    List<JsonNode> prs = new ArrayList<>();
+    while (true) {
+      HttpRequest post =
+          request(url)
+              .header("Content-Type", "application/json")
+              .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+              .build();
+      JsonNode result = parse(execute(post).body(), url);
+      JsonNode links =
+          result
+              .path("data")
+              .path("repository")
+              .path("issue")
+              .path("closedByPullRequestsReferences");
+      JsonNode page = links.path("pageInfo");
+      if (!result.path("errors").isEmpty()
+          || !links.path("nodes").isArray()
+          || !page.path("hasNextPage").isBoolean()) {
+        throw new GitHubException(200, "Incomplete GraphQL response for linked pull requests");
+      }
+      for (JsonNode node : links.path("nodes")) {
+        if (node.path("number").asInt() <= 0
+            || node.path("repository").path("nameWithOwner").asText("").isBlank()
+            || !List.of("OPEN", "CLOSED", "MERGED").contains(node.path("state").asText())
+            || ("MERGED".equals(node.path("state").asText()) && !node.hasNonNull("mergedAt"))) {
+          throw new GitHubException(200, "Incomplete GraphQL pull request");
+        }
+        prs.add(node);
+      }
+      if (!page.path("hasNextPage").asBoolean()) {
+        return prs;
+      }
+      String cursor = page.path("endCursor").asText("");
+      if (cursor.isBlank() || cursor.equals(variables.path("after").asText())) {
+        throw new GitHubException(200, "Invalid GraphQL cursor for linked pull requests");
+      }
+      variables.put("after", cursor);
+    }
+  }
+
   private Page fetch(String url) {
     Optional<CachedResponse> cached = cache.get(url);
+    HttpRequest.Builder get = request(url);
+    cached.ifPresent(entry -> get.header("If-None-Match", entry.etag()));
+    HttpResponse<String> response = execute(get.GET().build());
+    if (response.statusCode() == 304 && cached.isPresent()) {
+      return new Page(parse(cached.get().body(), url), cached.get().nextUrl());
+    }
+    String next = nextLink(response).orElse(null);
+    response
+        .headers()
+        .firstValue("ETag")
+        .ifPresent(etag -> cache.put(url, new CachedResponse(etag, response.body(), next)));
+    return new Page(parse(response.body(), url), next);
+  }
+
+  private HttpResponse<String> execute(HttpRequest request) {
+    URI url = request.uri();
     for (int attempt = 0; ; attempt++) {
-      HttpResponse<String> response = send(request(url, cached));
+      HttpResponse<String> response = send(request);
       RateLimit rateLimit = readRateLimit(response);
-      if (rateLimit != RateLimit.UNKNOWN) {
+      // GraphQL has a separate quota. Keep the report in REST requests.
+      if (rateLimit != RateLimit.UNKNOWN && request.method().equals("GET")) {
         lastRateLimit.set(rateLimit);
       }
       int status = response.statusCode();
-      if (status == 304 && cached.isPresent()) {
-        return new Page(parse(cached.get().body(), url), cached.get().nextUrl());
-      }
-      if (status == 200) {
-        String next = nextLink(response).orElse(null);
-        response
-            .headers()
-            .firstValue("ETag")
-            .ifPresent(etag -> cache.put(url, new CachedResponse(etag, response.body(), next)));
-        return new Page(parse(response.body(), url), next);
+      if (status == 200
+          || (status == 304 && request.headers().firstValue("If-None-Match").isPresent())) {
+        return response;
       }
       if (isRateLimited(response, rateLimit)) {
         Duration wait = rateLimitWait(response, rateLimit);
@@ -138,19 +217,17 @@ public final class GitHubClient {
     }
   }
 
-  private HttpRequest request(String url, Optional<CachedResponse> cached) {
+  private HttpRequest.Builder request(String url) {
     HttpRequest.Builder request =
         HttpRequest.newBuilder(URI.create(url))
             .timeout(Duration.ofSeconds(30))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "merge-radar")
-            .GET();
+            .header("User-Agent", "merge-radar");
     if (token != null && !token.isBlank()) {
       request.header("Authorization", "Bearer " + token);
     }
-    cached.ifPresent(entry -> request.header("If-None-Match", entry.etag()));
-    return request.build();
+    return request;
   }
 
   private HttpResponse<String> send(HttpRequest request) {

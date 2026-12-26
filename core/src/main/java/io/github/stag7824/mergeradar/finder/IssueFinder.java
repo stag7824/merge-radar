@@ -26,6 +26,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Finds issues worth working on across repositories.
@@ -184,7 +185,22 @@ public final class IssueFinder {
                 TIMELINE_MAX_PAGES)
             .stream()
             .map(GitHubJson::timelineEvent)
-            .toList();
+            .collect(Collectors.toCollection(ArrayList::new));
+    // REST reports a sidebar link as "connected" without identifying the pull request.
+    if (timeline.stream()
+        .anyMatch(
+            e -> e instanceof TimelineEvent.Other other && "connected".equals(other.event()))) {
+      for (var node : github.linkedPullRequests(issue.repo(), issue.number())) {
+        var linked = GitHubJson.linkedPullRequest(node);
+        // A mention and a sidebar link can describe the same PR. Prefer its current state.
+        timeline.removeIf(e ->
+            e instanceof TimelineEvent.CrossReference ref
+                && ref.pullRequest()
+                && ref.sourceNumber() == linked.sourceNumber()
+                && ref.sourceRepo().equalsIgnoreCase(linked.sourceRepo()));
+        timeline.add(linked);
+      }
+    }
     return claimDetector.assess(issue, timeline, now);
   }
 
